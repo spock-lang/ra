@@ -1925,6 +1925,23 @@ abort_receive(#{snapshot_phase := _Phase,
     {ra_state(), ra_server_state(), effects()}.
 handle_await_condition(#request_vote_rpc{} = Msg, State) ->
     {follower, State, [{next_event, Msg}]};
+handle_await_condition(#pre_vote_rpc{term = Term, candidate_id = Cand} = PreVote,
+                       #{current_term := CurTerm,
+                         cfg := #cfg{log_id = LogId},
+                         condition := #{timeout := #{transition_to := leader}}} = State)
+  when Term > CurTerm ->
+    case peer(Cand, State) of
+        undefined ->
+            ?WARN("~ts: await_condition saw pre_vote_rpc for unknown peer ~tw",
+                  [LogId, Cand]),
+            {await_condition, State, []};
+        _ ->
+            ?INFO("~ts: await_condition saw pre_vote_rpc from ~tw for term ~b"
+                  " abdicates term: ~b!",
+                  [LogId, Cand, Term, CurTerm]),
+            State1 = maps:remove(condition, State#{leader_id => undefined}),
+            {follower, update_term(Term, State1), [{next_event, PreVote}]}
+    end;
 handle_await_condition(#pre_vote_rpc{} = PreVote, State) ->
     process_pre_vote(await_condition, PreVote, State);
 handle_await_condition(election_timeout,
@@ -2250,6 +2267,10 @@ transfer_leadership_condition(#append_entries_rpc{term = Term},
   when Term > CurTerm ->
     {true, State};
 transfer_leadership_condition(#install_snapshot_rpc{term = Term},
+                              State = #{current_term := CurTerm})
+  when Term > CurTerm ->
+    {true, State};
+transfer_leadership_condition(#heartbeat_rpc{term = Term},
                               State = #{current_term := CurTerm})
   when Term > CurTerm ->
     {true, State};
