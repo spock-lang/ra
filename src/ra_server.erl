@@ -539,8 +539,10 @@ recover(#{cfg := #cfg{log_id = LogId,
     {ra_state(), ra_server_state(), effects()}.
 handle_leader({PeerId, #append_entries_reply{term = Term, success = true,
                                              next_index = NextIdx,
-                                             last_index = LastIdx}},
+                                             last_index = LastIdx,
+                                             last_term = LastTerm}},
               #{current_term := Term,
+                log := Log0,
                 cfg := #cfg{id = Id,
                             log_id = LogId} = Cfg} = State0) ->
     ok = incr_counter(Cfg, ?C_RA_SRV_AER_REPLIES_SUCCESS, 1),
@@ -550,31 +552,52 @@ handle_leader({PeerId, #append_entries_reply{term = Term, success = true,
                   [LogId, PeerId]),
             {leader, State0, []};
         #{match_index := MI, next_index := NI} = Peer0 ->
-            Peer = Peer0#{match_index => max(MI, LastIdx),
-                          next_index => max(NI, NextIdx)},
-            State1 = put_peer(PeerId, Peer, State0),
-            Effects00 = maybe_promote_peer(PeerId, State1, []),
-            {State2, Effects0} = evaluate_quorum(State1, Effects00),
-            {State3, Effects1} = process_pending_consistent_queries(State2,
-                                                                    Effects0),
-            Effects2 = [{next_event, info, pipeline_rpcs} | Effects1],
-            case State3 of
-                #{cluster := #{Id := _}} ->
-                    % leader is in the cluster
-                    {leader, State3, Effects2};
-                #{commit_index := CI,
-                  cluster_index_term := {CITIndex, _}}
-                  when CI >= CITIndex ->
-                    % leader is not in the cluster and the new cluster
-                    % config has been committed
-                    % time to say goodbye
-                    ?INFO("~ts: leader not in new cluster - goodbye", [LogId]),
-                    %% need to make pipelined rpcs here as cannot use next event
-                    {State, _, Effects} =
-                        make_pipelined_rpc_effects(State3, Effects2),
-                    {stop, State, Effects};
-                _ ->
-                    {leader, State3, Effects2}
+            {TermOk, Log1} =
+                case LastIdx > 0 of
+                    true ->
+                        case ra_log:fetch_term(LastIdx, Log0) of
+                            {OtherTerm, L1} when is_integer(OtherTerm),
+                                                 OtherTerm =/= LastTerm ->
+                                {false, L1};
+                            {_, L1} ->
+                                {true, L1}
+                        end;
+                    false ->
+                        {true, Log0}
+                end,
+            case TermOk of
+                false ->
+                    ?DEBUG("~ts: ignoring append_entries_reply from ~tw with"
+                           " mismatched last_term ~b at index ~b",
+                           [LogId, PeerId, LastTerm, LastIdx]),
+                    {leader, State0#{log => Log1}, []};
+                true ->
+                    Peer = Peer0#{match_index => max(MI, LastIdx),
+                                  next_index => max(NI, NextIdx)},
+                    State1 = put_peer(PeerId, Peer, State0#{log => Log1}),
+                    Effects00 = maybe_promote_peer(PeerId, State1, []),
+                    {State2, Effects0} = evaluate_quorum(State1, Effects00),
+                    {State3, Effects1} = process_pending_consistent_queries(State2,
+                                                                            Effects0),
+                    Effects2 = [{next_event, info, pipeline_rpcs} | Effects1],
+                    case State3 of
+                        #{cluster := #{Id := _}} ->
+                            % leader is in the cluster
+                            {leader, State3, Effects2};
+                        #{commit_index := CI,
+                          cluster_index_term := {CITIndex, _}}
+                          when CI >= CITIndex ->
+                            % leader is not in the cluster and the new cluster
+                            % config has been committed
+                            % time to say goodbye
+                            ?INFO("~ts: leader not in new cluster - goodbye", [LogId]),
+                            %% need to make pipelined rpcs here as cannot use next event
+                            {State, _, Effects} =
+                                make_pipelined_rpc_effects(State3, Effects2),
+                            {stop, State, Effects};
+                        _ ->
+                            {leader, State3, Effects2}
+                    end
             end
     end;
 handle_leader({PeerId, #append_entries_reply{term = Term}},
@@ -1337,7 +1360,8 @@ handle_follower(#append_entries_rpc{term = Term,
                     case LogIsValidated of
                         true ->
                             State1 = State0#{log => Log2,
-                                             commit_index => LeaderCommit},
+                                             commit_index => LeaderCommit,
+                                             validated_leader_term => {LeaderId, Term}},
                             ok = put_counter(Cfg, ?C_RA_SVR_METRIC_COMMIT_INDEX,
                                              LeaderCommit),
                             %% evaluate commit index as we may have received
@@ -1361,7 +1385,8 @@ handle_follower(#append_entries_rpc{term = Term,
                                    "Local last index ~b",
                                    [LogId, PLIdx, length(Entries0), LocalLastIdx]),
                             {LVTerm, State} = fetch_term(LastValidatedIdx,
-                                                         State0#{log => Log2}),
+                                                         maps:remove(validated_leader_term,
+                                                                     State0#{log => Log2})),
                             Reply = #append_entries_reply{term = CurTerm,
                                                           success = true,
                                                           next_index = LastValidatedIdx + 1,
@@ -1371,7 +1396,8 @@ handle_follower(#append_entries_rpc{term = Term,
                              [cast_reply(Id, LeaderId, Reply)]}
                     end;
                 [{FstIdx, _, _} | _] ->
-                    State1 = State0#{commit_index => LeaderCommit},
+                    State1 = State0#{commit_index => LeaderCommit,
+                                     validated_leader_term => {LeaderId, Term}},
                     ok = put_counter(Cfg, ?C_RA_SVR_METRIC_COMMIT_INDEX,
                                      LeaderCommit),
                     %% assert we're not writing below the last applied index
@@ -1396,7 +1422,7 @@ handle_follower(#append_entries_rpc{term = Term,
                     end
             end;
         {missing, Log0} ->
-            State = State0#{log => Log0},
+            State = maps:remove(validated_leader_term, State0#{log => Log0}),
             Reply = append_entries_reply(Term, false, State),
             ?INFO("~ts: follower did not have entry at ~b in ~b."
                   " Requesting ~tw from ~b",
@@ -1411,7 +1437,7 @@ handle_follower(#append_entries_rpc{term = Term,
                                    transition_to => follower}}},
              Effects};
         {term_mismatch, OtherTerm, Log0} ->
-            State1 = State0#{log => Log0},
+            State1 = maps:remove(validated_leader_term, State0#{log => Log0}),
             ?INFO("~ts: term mismatch - follower had entry at ~b with term ~b "
                   "but not with term ~b. "
                   "Asking leader ~tw to resend from ~b",
@@ -1472,8 +1498,10 @@ handle_follower({ra_log_event, Evt}, #{log := Log0,
     {Log, Effects} = ra_log:handle_event(Evt, Log0),
     State = State0#{log => Log},
     {State1, Effects1} = maybe_emit_pending_release_cursor(State, Effects),
+    Validated = maps:get(validated_leader_term, State1, undefined),
     case LW =/= ra_log:last_written(Log) of
-        true when LeaderId =/= undefined ->
+        true when LeaderId =/= undefined,
+                  Validated =:= {LeaderId, Term} ->
             %% last written has changed so we need to send an AER reply
             Reply = append_entries_reply(Term, true, State1),
             {follower, State1, [cast_reply(Id, LeaderId, Reply) | Effects1]};
@@ -1595,7 +1623,8 @@ handle_follower(#install_snapshot_rpc{term = Term,
           end,
     {receive_snapshot, update_term(Term, State0#{log => Log,
                                                  snapshot_phase => ChunkFlag,
-                                                 leader_id => LeaderId}),
+                                                 leader_id => LeaderId,
+                                                 validated_leader_term => {LeaderId, Term}}),
      [{next_event, Rpc}, {record_leader_msg, LeaderId}]};
 handle_follower(#install_snapshot_rpc{term = Term,
                                       meta = #{index := SnapIdx,
