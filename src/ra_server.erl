@@ -2892,6 +2892,7 @@ call_for_election(TargetState, State) ->
     call_for_election(TargetState, State, []).
 
 call_for_election(candidate, #{cfg := #cfg{id = Id, log_id = LogId} = Cfg,
+                               cluster := Cluster,
                                current_term := CurrentTerm} = State0,
                  Effects) ->
     ok = incr_counter(Cfg, ?C_RA_SRV_ELECTIONS, 1),
@@ -2905,15 +2906,22 @@ call_for_election(candidate, #{cfg := #cfg{id = Id, log_id = LogId} = Cfg,
                                        last_log_index = LastIdx,
                                        last_log_term = LastTerm}}
             || PeerId <- PeerIds],
-    % vote for self
-    VoteForSelf = #request_vote_result{term = NewTerm, vote_granted = true},
+    % vote for self only if a member of the active cluster
+    SelfVoteEffs = case is_map_key(Id, Cluster) of
+                       true ->
+                           [{next_event, cast,
+                             #request_vote_result{term = NewTerm,
+                                                  vote_granted = true}}];
+                       false ->
+                           []
+                   end,
     State = update_term_and_voted_for(NewTerm, Id, State0),
     {candidate, State#{leader_id => undefined, votes => 0},
-     [{next_event, cast, VoteForSelf},
-      {send_vote_requests, Reqs} | Effects]};
+     SelfVoteEffs ++ [{send_vote_requests, Reqs} | Effects]};
 call_for_election(pre_vote, #{cfg := #cfg{id = Id,
                                           log_id = LogId,
                                           machine_version = MacVer} = Cfg,
+                              cluster := Cluster,
                               current_term := Term} = State0,
                  Effects) ->
     ok = incr_counter(Cfg, ?C_RA_SRV_PRE_VOTE_ELECTIONS, 1),
@@ -2928,14 +2936,19 @@ call_for_election(pre_vote, #{cfg := #cfg{id = Id,
                                    last_log_index = LastIdx,
                                    last_log_term = LastTerm}}
             || PeerId <- PeerIds],
-    % vote for self
-    VoteForSelf = #pre_vote_result{term = Term, token = Token,
-                                   vote_granted = true},
+    % vote for self only if a member of the active cluster
+    SelfVoteEffs = case is_map_key(Id, Cluster) of
+                       true ->
+                           [{next_event, cast,
+                             #pre_vote_result{term = Term, token = Token,
+                                              vote_granted = true}}];
+                       false ->
+                           []
+                   end,
     State = update_term_and_voted_for(Term, Id, State0),
     {pre_vote, State#{leader_id => undefined, votes => 0,
                       pre_vote_token => Token},
-     [{next_event, cast, VoteForSelf},
-      {send_vote_requests, Reqs} | Effects]}.
+     SelfVoteEffs ++ [{send_vote_requests, Reqs} | Effects]}.
 
 process_pre_vote(FsmState, #pre_vote_rpc{term = Term, candidate_id = Cand,
                                          version = Version,
